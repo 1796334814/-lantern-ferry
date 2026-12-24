@@ -1,0 +1,858 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lantern Ferry — A Tiny Open World on One River</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#14102b;overflow:hidden;
+    font-family:Georgia,'Times New Roman',serif;color:#ffe9c4}
+  #wrap{position:fixed;inset:0}
+  canvas#game{display:block;width:100%;height:100%}
+  .panel{position:absolute;background:rgba(20,14,44,.78);border:1px solid rgba(255,190,90,.45);
+    border-radius:12px;padding:10px 14px;backdrop-filter:blur(3px);
+    box-shadow:0 4px 24px rgba(0,0,0,.45);pointer-events:none}
+  #quests{top:14px;left:14px;max-width:320px;font-size:14px;line-height:1.45}
+  #quests h2{margin:0 0 6px;font-size:16px;letter-spacing:.06em;color:#ffcf87;font-weight:normal}
+  #quests .done{color:#9fd8a8;text-decoration:line-through}
+  #quests .wet{color:#ff9d8a}
+  #status{top:14px;left:50%;transform:translateX(-50%);font-size:15px;text-align:center;white-space:nowrap}
+  #prompt{bottom:22px;left:50%;transform:translateX(-50%);font-size:16px;text-align:center;display:none}
+  #toast{bottom:78px;left:50%;transform:translateX(-50%);font-size:16px;text-align:center;
+    display:none;color:#ffe2a8;max-width:80%}
+  #overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
+    justify-content:center;text-align:center;background:radial-gradient(ellipse at 50% 65%,
+    rgba(255,140,60,.22),rgba(16,10,40,.88) 70%);cursor:pointer;padding:20px}
+  #overlay h1{font-size:56px;margin:0 0 6px;font-weight:normal;letter-spacing:.04em;
+    color:#ffd9a0;text-shadow:0 0 32px rgba(255,150,50,.75)}
+  #overlay .sub{font-size:19px;font-style:italic;color:#f4c98d;margin-bottom:22px}
+  #overlay .story{max-width:640px;font-size:16px;line-height:1.65;color:#ffe9c4}
+  #overlay .keys{margin-top:20px;font-size:15px;color:#ffcf87;line-height:1.9}
+  #overlay .start{margin-top:26px;font-size:20px;color:#fff3d6;
+    animation:pulse 1.6s ease-in-out infinite}
+  @keyframes pulse{0%,100%{opacity:.55}50%{opacity:1}}
+  kbd{background:rgba(255,220,160,.16);border:1px solid rgba(255,200,120,.5);
+    border-radius:5px;padding:0 7px;font-family:inherit}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game"></canvas>
+  <div id="quests" class="panel"></div>
+  <div id="status" class="panel"></div>
+  <div id="toast" class="panel"></div>
+  <div id="prompt" class="panel"></div>
+  <div id="overlay">
+    <h1>🏮 Lantern Ferry</h1>
+    <div class="sub">A tiny open world on one river</div>
+    <div class="story">The roads drowned years ago, and only the lanterns remember the way.
+      You are the night ferryman. Before the dusk bell rings, deliver three parcels:
+      medicine to the shrine keeper, a love letter that must not get wet,
+      and a parcel that ticks. Walk the boardwalks, or pole your ferry up the river —
+      every delivery lights a lantern and opens a shortcut.</div>
+    <div class="keys">
+      <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> walk / pole &nbsp;·&nbsp;
+      <kbd>E</kbd> board · alight · deliver &nbsp;·&nbsp;
+      <kbd>Shift</kbd> hurry &nbsp;·&nbsp; <kbd>M</kbd> map &nbsp;·&nbsp;
+      🖱 click a river spirit to photograph it
+    </div>
+    <div class="start">— click or press Enter to begin —</div>
+  </div>
+</div>
+<script>
+'use strict';
+/* Lantern Ferry — a self-contained open-world game. No network, no assets:
+   every pixel and sound is generated in code. */
+const TAU=Math.PI*2;
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const lerp=(a,b,t)=>a+(b-a)*t;
+const dist=(x1,y1,x2,y2)=>Math.hypot(x2-x1,y2-y1);
+/* deterministic RNG so the valley is the same every visit */
+let seed=20261224;
+const rnd=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296;};
+const rr=(a,b)=>a+rnd()*(b-a);
+
+/* ---------------- world geometry ---------------- */
+const WORLD=2400;
+/* the river: a Catmull-Rom spline through these control points */
+const RIVER_CTRL=[[1200,2500],[1040,2080],[1310,1660],[940,1260],[1260,860],[1040,460],[1210,-100]];
+function catmull(p0,p1,p2,p3,t){
+  const t2=t*t,t3=t2*t;
+  return [0.5*((2*p1[0])+(-p0[0]+p2[0])*t+(2*p0[0]-5*p1[0]+4*p2[0]-p3[0])*t2+(-p0[0]+3*p1[0]-3*p2[0]+p3[0])*t3),
+          0.5*((2*p1[1])+(-p0[1]+p2[1])*t+(2*p0[1]-5*p1[1]+4*p2[1]-p3[1])*t2+(-p0[1]+3*p1[1]-3*p2[1]+p3[1])*t3)];
+}
+const riverPts=[];
+for(let i=0;i<RIVER_CTRL.length-1;i++){
+  const p0=RIVER_CTRL[Math.max(0,i-1)],p1=RIVER_CTRL[i],p2=RIVER_CTRL[i+1],
+        p3=RIVER_CTRL[Math.min(RIVER_CTRL.length-1,i+2)];
+  for(let j=0;j<40;j++)riverPts.push(catmull(p0,p1,p2,p3,j/40));
+}
+riverPts.push(RIVER_CTRL[RIVER_CTRL.length-1]);
+const RIVER_W=150; /* half-width of the water */
+function riverDist(x,y){
+  let m=1e9;
+  for(let i=0;i<riverPts.length;i+=2){
+    const d=dist(x,y,riverPts[i][0],riverPts[i][1]);
+    if(d<m)m=d;
+  }
+  return m;
+}
+function riverPointAt(frac){ /* frac 0=south mouth, 1=north source */
+  const i=clamp(Math.floor(frac*(riverPts.length-1)),0,riverPts.length-1);
+  return riverPts[i];
+}
+/* five docks along the lantern route, south to north */
+const DOCKS=[
+  {name:'Home Dock',        frac:0.06, side: 1},
+  {name:'Reed Gate',        frac:0.27, side:-1},
+  {name:'Market Steps',     frac:0.47, side: 1},
+  {name:'Clock Tower Pier', frac:0.68, side:-1},
+  {name:'Shrine Landing',   frac:0.90, side:-1},
+];
+for(const d of DOCKS){
+  const p=riverPointAt(d.frac), q=riverPointAt(clamp(d.frac+0.02,0,1));
+  let nx=-(q[1]-p[1]), ny=(q[0]-p[0]); const nl=Math.hypot(nx,ny)||1; nx/=nl; ny/=nl;
+  d.waterX=p[0]; d.waterY=p[1];
+  d.x=p[0]+nx*d.side*(RIVER_W+34); d.y=p[1]+ny*d.side*(RIVER_W+34);
+  d.lit=false;
+}
+/* boardwalk: a walkable plank road threading the docks along the banks */
+const boardwalk=[];
+for(let i=0;i<DOCKS.length;i++){
+  const d=DOCKS[i];
+  if(i>0){
+    const prev=DOCKS[i-1];
+    for(let j=1;j<8;j++){
+      const f=lerp(prev.frac,d.frac,j/8), p=riverPointAt(f), q=riverPointAt(clamp(f+0.02,0,1));
+      let nx=-(q[1]-p[1]), ny=(q[0]-p[0]); const nl=Math.hypot(nx,ny)||1; nx/=nl; ny/=nl;
+      const side=j<4?prev.side:d.side;
+      boardwalk.push([p[0]+nx*side*(RIVER_W+52),p[1]+ny*side*(RIVER_W+52)]);
+    }
+  }
+  boardwalk.push([d.x,d.y]);
+}
+function pathDist(x,y,path){
+  let m=1e9;
+  for(let i=0;i<path.length-1;i++){
+    const [ax,ay]=path[i],[bx,by]=path[i+1];
+    const dx=bx-ax,dy=by-ay,L2=dx*dx+dy*dy||1;
+    const t=clamp(((x-ax)*dx+(y-ay)*dy)/L2,0,1);
+    m=Math.min(m,dist(x,y,ax+dx*t,ay+dy*t));
+  }
+  return m;
+}
+/* shortcuts unlocked by deliveries */
+const bridgePath=[[560,470],[800,420],[1040,430]];        /* rope bridge to the shrine hill */
+const canalPath=[[1500,1500],[1360,1280],[1420,1040]];     /* drained canal through the terraces */
+
+const LANDMARKS=[
+  {id:'market', name:'Market Town',     x:1620,y:1240,kind:'market'},
+  {id:'shrine', name:'Hilltop Shrine',  x:520, y:380, kind:'shrine'},
+  {id:'tower',  name:'Clock Tower',     x:0,   y:0,   kind:'tower'}, /* placed in the river below */
+  {id:'bamboo', name:'Bamboo Forest',   x:430, y:1500,kind:'bamboo'},
+  {id:'terraces',name:'Rice Terraces',  x:1780,y:760, kind:'terraces'},
+  {id:'reed',   name:'Reed Village',    x:640, y:1980,kind:'village'},
+  {id:'home',   name:'Home Village',    x:1560,y:2160,kind:'village'},
+];
+{ const p=riverPointAt(0.68); LANDMARKS[2].x=p[0]+40; LANDMARKS[2].y=p[1]-30; }
+const lm=id=>LANDMARKS.find(l=>l.id===id);
+
+/* ---------------- decoration (seeded, generated once) ---------------- */
+const trees=[],reeds=[],houses=[],stalls=[],lanterns=[],fireflies=[],debris=[];
+function scatter(n,fn){for(let i=0;i<n;i++)fn();}
+scatter(340,()=>{const x=rr(60,WORLD-60),y=rr(60,WORLD-60);
+  if(riverDist(x,y)>RIVER_W+40&&pathDist(x,y,boardwalk)>46)
+    trees.push({x,y,s:rr(.5,1.05),bamboo:dist(x,y,430,1500)<430,hue:rr(0,1)});});
+scatter(240,()=>{const p=riverPointAt(rnd()),side=rnd()<.5?-1:1;
+  reeds.push({x:p[0]+side*(RIVER_W+rr(-24,40)),y:p[1]+rr(-80,80),s:rr(.6,1.2),ph:rnd()*TAU});});
+function village(cx,cy,n,spread){
+  for(let i=0;i<n;i++){
+    const x=cx+rr(-spread,spread),y=cy+rr(-spread*.7,spread*.7);
+    if(riverDist(x,y)<RIVER_W+30)continue;
+    houses.push({x,y,w:rr(52,86),h:rr(40,60),roof:rnd(),lit:rnd()<.85});
+  }
+}
+village(1620,1240,16,230); village(640,1980,10,190); village(1560,2160,10,190);
+village(520,470,5,130);
+scatter(14,()=>{stalls.push({x:1620+rr(-210,210),y:1240+rr(-130,150),c:rnd()});});
+for(const d of DOCKS)lanterns.push({x:d.x,y:d.y-26,dock:d});
+scatter(46,()=>{const p=riverPointAt(rnd());
+  lanterns.push({x:p[0]+rr(-1,1)*(RIVER_W+16),y:p[1]+rr(-60,60),dock:null});});
+scatter(90,()=>fireflies.push({x:rr(0,WORLD),y:rr(0,WORLD),ph:rnd()*TAU,sp:rr(.2,.7)}));
+scatter(15,()=>{const p=riverPointAt(rnd());
+  debris.push({x:p[0]+rr(-90,90),y:p[1]+rr(-90,90),r:rr(14,30),ph:rnd()*TAU});});
+const SPIRITS=[
+  {x:430,y:1420},{x:1700,y:700},{x:700,y:2050},{x:1500,y:1180},{x:900,y:520},
+].map(s=>({...s,got:false,ph:rnd()*TAU}));
+const NPCS=[
+  {x:DOCKS[0].x+40,y:DOCKS[0].y-10,name:'Grandma Fen',c:'#e8a2b4'},
+  {x:1620,y:1190,name:'Noticeboard',c:'#ffd98a'},
+  {x:560,y:430,name:'Shrine Keeper',c:'#a8d8ea'},
+  {x:DOCKS[3].x+30,y:DOCKS[3].y,name:'Old Tam',c:'#b8e0b0'},
+];
+/* ---------------- game state ---------------- */
+const parcels=[
+  {id:'medicine',icon:'💊',label:'Medicine → Shrine Keeper',dest:()=>({x:560,y:430}),
+   done:false,unlock:'The shrine lantern is lit — a rope bridge now spans the river to the hill.'},
+  {id:'letter',icon:'💌',label:'Love letter → Market noticeboard (keep it dry!)',
+   dest:()=>({x:1620,y:1190}),done:false,wet:0,
+   unlock:'The market lanterns flare up — the old canal has drained into a walkable shortcut.'},
+  {id:'ticking',icon:'⏰',label:'Ticking parcel → Clock Tower Pier',dest:()=>({x:DOCKS[3].x,y:DOCKS[3].y}),
+   done:false,unlock:'The tower bell tolls once. It was only a clock. Probably.'},
+];
+const G={
+  started:false,over:false,time:0,bell:480, /* 8 minutes to the dusk bell */
+  px:DOCKS[0].x,py:DOCKS[0].y,face:1,moving:false,
+  bx:DOCKS[0].waterX+(DOCKS[0].x-DOCKS[0].waterX)*0.55,
+  by:DOCKS[0].waterY+(DOCKS[0].y-DOCKS[0].waterY)*0.55,
+  bAngle:-Math.PI/2,boating:false,
+  bridge:false,canal:false,spirits:0,score:0,mapOpen:false,flash:0,
+  camX:DOCKS[0].x,camY:DOCKS[0].y,toastUntil:0,cat:0,
+};
+DOCKS[0].lit=true;
+const explored=new Set();
+const CELL=60;
+function reveal(x,y){
+  const r=300;
+  for(let gx=Math.floor((x-r)/CELL);gx<=Math.floor((x+r)/CELL);gx++)
+    for(let gy=Math.floor((y-r)/CELL);gy<=Math.floor((y+r)/CELL);gy++)
+      if(dist(x,y,gx*CELL+CELL/2,gy*CELL+CELL/2)<r)explored.add(gx+','+gy);
+}
+const keys={};
+addEventListener('keydown',e=>{
+  keys[e.key.toLowerCase()]=true;
+  if(!G.started&&(e.key==='Enter'||e.key===' '))startGame();
+  else if(e.key.toLowerCase()==='e')interact();
+  else if(e.key.toLowerCase()==='m')G.mapOpen=!G.mapOpen;
+  if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(e.key.toLowerCase()))e.preventDefault();
+});
+addEventListener('keyup',e=>keys[e.key.toLowerCase()]=false);
+const cv=document.getElementById('game'),ctx=cv.getContext('2d');
+let VW=0,VH=0,DPR=1;
+function resize(){
+  DPR=Math.min(devicePixelRatio||1,2);
+  VW=innerWidth;VH=innerHeight;
+  cv.width=VW*DPR;cv.height=VH*DPR;
+}
+addEventListener('resize',resize);resize();
+const overlay=document.getElementById('overlay');
+overlay.addEventListener('click',()=>{if(!G.started)startGame();});
+let audioCtx=null;
+function pluck(freq,dur=0.5,vol=0.12){
+  try{
+    audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
+    const t=audioCtx.currentTime,o=audioCtx.createOscillator(),g=audioCtx.createGain();
+    o.type='triangle';o.frequency.value=freq;
+    g.gain.setValueAtTime(vol,t);g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    o.connect(g).connect(audioCtx.destination);o.start(t);o.stop(t+dur);
+  }catch(e){/* audio is a garnish, never a blocker */}
+}
+function startGame(){
+  if(G.started)return;
+  G.started=true;overlay.style.display='none';
+  pluck(523.25);setTimeout(()=>pluck(659.25),140);setTimeout(()=>pluck(783.99),280);
+  toast('Three parcels, one river, and a cat who supervises. Follow the lantern route north. 🐱');
+}
+function toast(msg,secs=5){
+  const el=document.getElementById('toast');
+  el.textContent=msg;el.style.display='block';
+  G.toastUntil=G.time+secs;
+}
+function walkable(x,y){
+  if(x<30||y<30||x>WORLD-30||y>WORLD-30)return false;
+  if(riverDist(x,y)>RIVER_W+6)return true;                 /* dry land */
+  if(pathDist(x,y,boardwalk)<30)return true;               /* boardwalk & docks */
+  if(G.bridge&&pathDist(x,y,bridgePath)<30)return true;    /* rope bridge */
+  if(G.canal&&pathDist(x,y,canalPath)<34)return true;      /* drained canal */
+  return false;
+}
+function boatable(x,y){
+  return riverDist(x,y)<RIVER_W+12&&x>20&&y>20&&x<WORLD-20&&y<WORLD-20;
+}
+function nearestDock(x,y,maxD){
+  let best=null,bd=maxD;
+  for(const d of DOCKS){const dd=dist(x,y,d.x,d.y);if(dd<bd){bd=dd;best=d;}}
+  return best;
+}
+function currentPrompt(){
+  if(!G.started||G.over)return null;
+  if(G.boating){
+    const d=nearestDock(G.bx,G.by,240);
+    return d?{text:`E — alight at ${d.name}`,act:'alight',dock:d}:null;
+  }
+  for(const p of parcels){
+    if(p.done)continue;
+    const t=p.dest();
+    if(dist(G.px,G.py,t.x,t.y)<95)return{text:`E — deliver ${p.icon} ${p.label.split('→')[0].trim()}`,act:'deliver',parcel:p};
+  }
+  const letter=parcels[1];
+  if(!letter.done&&letter.wet>=100&&dist(G.px,G.py,DOCKS[0].x,DOCKS[0].y)<110)
+    return{text:'E — Grandma Fen rewrites the soggy letter',act:'rewrite'};
+  if(dist(G.px,G.py,G.bx,G.by)<245)return{text:'E — board the ferry',act:'board'};
+  return null;
+}
+function interact(){
+  const pr=currentPrompt();if(!pr)return;
+  if(pr.act==='board'){G.boating=true;G.px=G.bx;G.py=G.by;pluck(392);toast('Aboard. Pole with WASD — Shift hurries, but splashes the letter.');}
+  else if(pr.act==='alight'){
+    G.boating=false;G.px=pr.dock.x;G.py=pr.dock.y;pr.dock.lit=true;pluck(440);
+    toast(`Alighted at ${pr.dock.name}. Its lantern is lit.`);
+  }
+  else if(pr.act==='rewrite'){parcels[1].wet=0;pluck(587.33);
+    toast('“Again?” Grandma Fen sighs, and writes it out once more. Keep this one dry.');}
+  else if(pr.act==='deliver'){
+    const p=pr.parcel;p.done=true;G.score+=300;
+    if(p.id==='medicine'){G.bridge=true;DOCKS[4].lit=true;}
+    if(p.id==='letter'){G.canal=true;DOCKS[2].lit=true;}
+    if(p.id==='ticking'){DOCKS[3].lit=true;}
+    pluck(659.25);setTimeout(()=>pluck(880),160);setTimeout(()=>pluck(1046.5),320);
+    toast('✅ Delivered! '+p.unlock,7);
+    if(parcels.every(q=>q.done))endGame();
+  }
+}
+function endGame(){
+  G.over=true;
+  const mins=Math.floor(G.time/60),secs=Math.floor(G.time%60);
+  const before=G.time<G.bell;
+  G.score+=(before?Math.floor((G.bell-G.time))*2:0)+G.spirits*100;
+  overlay.innerHTML=`<h1>🏮 The Bell Tolls</h1>
+    <div class="sub">${before?'All three parcels delivered before dusk.':'Delivered, a little after dark — the lanterns forgive you.'}</div>
+    <div class="story">Time ${mins}:${String(secs).padStart(2,'0')} · River spirits photographed ${G.spirits}/5 ·
+    Score <b>${G.score}</b><br>The valley glows from Home Dock to the shrine,
+    and the cat — who supervised everything — is asleep on the ticking parcel.</div>
+    <div class="start">— refresh the page to ferry again —</div>`;
+  overlay.style.display='flex';
+}
+cv.addEventListener('click',e=>{
+  if(!G.started||G.over)return;
+  const wx=G.camX+(e.clientX-VW/2),wy=G.camY+(e.clientY-VH/2);
+  for(const s of SPIRITS){
+    if(s.got)continue;
+    if(dist(wx,wy,s.x,s.y)<95&&dist(G.px,G.py,s.x,s.y)<330){
+      s.got=true;G.spirits++;G.score+=100;G.flash=0.25;pluck(1174.66,0.7,0.1);
+      toast(`📸 River spirit photographed (${G.spirits}/5) for the market noticeboard.`);
+      return;
+    }
+  }
+});
+function update(dt){
+  if(!G.started||G.over)return;
+  G.time+=dt;G.flash=Math.max(0,G.flash-dt);
+  let dx=0,dy=0;
+  if(keys['a']||keys['arrowleft'])dx-=1;
+  if(keys['d']||keys['arrowright'])dx+=1;
+  if(keys['w']||keys['arrowup'])dy-=1;
+  if(keys['s']||keys['arrowdown'])dy+=1;
+  const hurry=keys['shift'];
+  G.moving=!!(dx||dy);
+  if(G.moving){
+    const L=Math.hypot(dx,dy);dx/=L;dy/=L;
+    if(dx)G.face=dx>0?1:-1;
+    if(G.boating){
+      const sp=hurry?330:205;
+      const nx=G.bx+dx*sp*dt,ny=G.by+dy*sp*dt;
+      if(boatable(nx,G.by))G.bx=nx;
+      if(boatable(G.bx,ny))G.by=ny;
+      /* gentle current nudges the ferry back toward mid-river */
+      let near=riverPts[0],nd=1e9;
+      for(const p of riverPts){const d=dist(G.bx,G.by,p[0],p[1]);if(d<nd){nd=d;near=p;}}
+      if(nd>70){G.bx+=(near[0]-G.bx)*0.35*dt;G.by+=(near[1]-G.by)*0.35*dt;}
+      G.bAngle=Math.atan2(dy,dx);
+      G.px=G.bx;G.py=G.by;
+      /* hurrying splashes the love letter; debris makes it worse */
+      const letter=parcels[1];
+      if(!letter.done&&letter.wet<100){
+        let splash=hurry?1.1:0;
+        for(const d of debris)if(dist(G.bx,G.by,d.x,d.y)<d.r+34)splash+=hurry?5:2;
+        if(splash>0){
+          letter.wet=Math.min(100,letter.wet+splash*dt);
+          if(letter.wet>=100)toast('💧 The letter is soaked through! Take it back to Grandma Fen at Home Dock.',7);
+        }
+      }
+    }else{
+      const sp=hurry?300:215;
+      const nx=G.px+dx*sp*dt,ny=G.py+dy*sp*dt;
+      if(walkable(nx,G.py))G.px=nx;
+      if(walkable(G.px,ny))G.py=ny;
+    }
+  }
+  /* lighting a dock lantern just by arriving near it */
+  for(const d of DOCKS)if(dist(G.px,G.py,d.x,d.y)<120)d.lit=true;
+  reveal(G.px,G.py);
+  G.camX=lerp(G.camX,clamp(G.px,VW/2-200,WORLD-VW/2+200),1-Math.pow(0.001,dt));
+  G.camY=lerp(G.camY,clamp(G.py,VH/2-200,WORLD-VH/2+200),1-Math.pow(0.001,dt));
+  if(G.time>G.toastUntil)document.getElementById('toast').style.display='none';
+  updateHUD();
+}
+function fmtTime(s){s=Math.max(0,Math.ceil(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}
+function updateHUD(){
+  const q=document.getElementById('quests');
+  q.innerHTML='<h2>🏮 Tonight’s deliveries</h2>'+parcels.map(p=>{
+    let extra='';
+    if(p.id==='letter'&&!p.done&&p.wet>0)
+      extra=` <span class="wet">(${p.wet>=100?'soaked!':Math.floor(p.wet)+'% damp'})</span>`;
+    return `<div class="${p.done?'done':''}">${p.done?'✅':'▢'} ${p.icon} ${p.label}${extra}</div>`;
+  }).join('')+`<div>📸 River spirits ${G.spirits}/5 · click one nearby</div>`;
+  const left=G.bell-G.time;
+  document.getElementById('status').innerHTML=
+    `🔔 dusk bell in <b>${fmtTime(left)}</b> &nbsp;·&nbsp; ⭐ ${G.score}`+
+    (G.boating?' &nbsp;·&nbsp; ⛵ on the river':' &nbsp;·&nbsp; 🚶 on foot');
+  const pr=currentPrompt(),el=document.getElementById('prompt');
+  if(pr){el.textContent=pr.text;el.style.display='block';}
+  else el.style.display='none';
+}
+/* ---------------- rendering ---------------- */
+function w2s(x,y){return[x-G.camX+VW/2,y-G.camY+VH/2];}
+function onScreen(x,y,m=160){const[sx,sy]=w2s(x,y);return sx>-m&&sy>-m&&sx<VW+m&&sy<VH+m;}
+function glow(x,y,r,color,alpha){
+  const[sx,sy]=w2s(x,y);
+  const g=ctx.createRadialGradient(sx,sy,0,sx,sy,r);
+  g.addColorStop(0,color);g.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.save();ctx.globalAlpha=alpha;ctx.globalCompositeOperation='lighter';
+  ctx.fillStyle=g;ctx.beginPath();ctx.arc(sx,sy,r,0,TAU);ctx.fill();ctx.restore();
+}
+function drawTerrain(t){
+  const g=ctx.createLinearGradient(0,0,0,VH);
+  g.addColorStop(0,'#2b2a55');g.addColorStop(.55,'#274b4a');g.addColorStop(1,'#1d3a3f');
+  ctx.fillStyle=g;ctx.fillRect(0,0,VW,VH);
+  /* dusk-lit meadow patches */
+  for(let i=0;i<70;i++){
+    const x=((i*733)%WORLD),y=((i*1049)%WORLD);
+    if(!onScreen(x,y,320))continue;
+    const[sx,sy]=w2s(x,y);
+    ctx.fillStyle=i%3?'rgba(88,140,90,.20)':'rgba(214,140,80,.13)';
+    ctx.beginPath();ctx.ellipse(sx,sy,150+(i%5)*46,90+(i%4)*34,i,0,TAU);ctx.fill();
+  }
+  /* rice terraces: contour arcs on the east hill */
+  const tc=lm('terraces');
+  for(let i=9;i>0;i--){
+    const[sx,sy]=w2s(tc.x,tc.y);
+    ctx.fillStyle=i%2?'rgba(96,168,110,.5)':'rgba(70,140,120,.55)';
+    ctx.beginPath();ctx.ellipse(sx,sy,i*40,i*23,0.3,0,TAU);ctx.fill();
+    ctx.strokeStyle='rgba(255,220,160,.25)';ctx.lineWidth=2;ctx.stroke();
+  }
+  /* shrine hill */
+  const sc=lm('shrine');let[sx,sy]=w2s(sc.x,sc.y);
+  let hg=ctx.createRadialGradient(sx,sy,10,sx,sy,330);
+  hg.addColorStop(0,'rgba(120,150,110,.75)');hg.addColorStop(1,'rgba(60,90,80,0)');
+  ctx.fillStyle=hg;ctx.beginPath();ctx.arc(sx,sy,330,0,TAU);ctx.fill();
+}
+function strokePath(path,width,style,dash){
+  ctx.save();ctx.strokeStyle=style;ctx.lineWidth=width;
+  ctx.lineCap='round';ctx.lineJoin='round';
+  if(dash)ctx.setLineDash(dash);
+  ctx.beginPath();
+  path.forEach((p,i)=>{const[sx,sy]=w2s(p[0],p[1]);i?ctx.lineTo(sx,sy):ctx.moveTo(sx,sy);});
+  ctx.stroke();ctx.restore();
+}
+function drawRiver(t){
+  strokePath(riverPts,RIVER_W*2+26,'rgba(240,190,130,.30)');       /* sandy bank */
+  const g=ctx.createLinearGradient(0,0,VW,VH);
+  g.addColorStop(0,'#2e5f8a');g.addColorStop(.5,'#27567e');g.addColorStop(1,'#1d4468');
+  strokePath(riverPts,RIVER_W*2,g);
+  strokePath(riverPts,RIVER_W*1.25,'rgba(90,160,200,.35)');
+  /* sunset glitter */
+  ctx.save();ctx.globalCompositeOperation='lighter';
+  for(let i=0;i<130;i++){
+    const p=riverPts[(i*37)%riverPts.length];
+    const x=p[0]+Math.sin(i*12.9)*105,y=p[1]+((i*53)%90-45);
+    if(!onScreen(x,y,40))continue;
+    const[sx,sy]=w2s(x,y),tw=0.5+0.5*Math.sin(t*2.2+i*1.7);
+    ctx.fillStyle=`rgba(255,${170+Math.floor(50*tw)},90,${0.10+0.30*tw})`;
+    ctx.fillRect(sx-14*tw-4,sy,28*tw+8,2.4);
+  }
+  ctx.restore();
+  /* floating debris */
+  for(const d of debris){
+    if(!onScreen(d.x,d.y,80))continue;
+    const[sx,sy]=w2s(d.x,d.y+Math.sin(t+d.ph)*3);
+    ctx.fillStyle='rgba(90,64,44,.9)';
+    ctx.beginPath();ctx.ellipse(sx,sy,d.r,d.r*.45,d.ph,0,TAU);ctx.fill();
+    ctx.strokeStyle='rgba(255,255,255,.18)';ctx.stroke();
+  }
+}
+function drawPaths(t){
+  strokePath(boardwalk,30,'rgba(122,86,54,.95)');
+  strokePath(boardwalk,30,'rgba(0,0,0,0)');
+  /* plank stripes */
+  ctx.save();ctx.strokeStyle='rgba(70,46,26,.55)';ctx.lineWidth=3;
+  for(let i=0;i<boardwalk.length-1;i++){
+    const a=boardwalk[i],b=boardwalk[i+1],L=dist(a[0],a[1],b[0],b[1]);
+    for(let s=0;s<L;s+=26){
+      const x=lerp(a[0],b[0],s/L),y=lerp(a[1],b[1],s/L);
+      if(!onScreen(x,y,60))continue;
+      const[sx,sy]=w2s(x,y);
+      ctx.beginPath();ctx.moveTo(sx-13,sy);ctx.lineTo(sx+13,sy);ctx.stroke();
+    }
+  }
+  ctx.restore();
+  if(G.canal){
+    strokePath(canalPath,44,'rgba(110,150,120,.8)');
+    strokePath(canalPath,44,'rgba(255,220,160,.18)',[4,14]);
+  }
+  if(G.bridge){
+    strokePath(bridgePath,26,'rgba(140,100,60,.95)');
+    strokePath(bridgePath,4,'rgba(255,230,180,.8)');
+  }
+  /* the lantern route: a dotted line of light threading the five docks */
+  ctx.save();ctx.globalCompositeOperation='lighter';
+  const route=DOCKS.map(d=>[d.waterX,d.waterY]);
+  strokePath(route,5,'rgba(255,190,90,.85)',[2,17]);
+  ctx.restore();
+}
+function drawHouse(h){
+  if(!onScreen(h.x,h.y,140))return;
+  const[sx,sy]=w2s(h.x,h.y);
+  ctx.fillStyle='rgba(0,0,0,.28)';
+  ctx.beginPath();ctx.ellipse(sx,sy+h.h*.62,h.w*.62,h.h*.3,0,0,TAU);ctx.fill();
+  /* stilts + walls */
+  ctx.strokeStyle='#4a3524';ctx.lineWidth=4;
+  for(const ox of[-h.w*.36,h.w*.36]){
+    ctx.beginPath();ctx.moveTo(sx+ox,sy+h.h*.3);ctx.lineTo(sx+ox,sy+h.h*.75);ctx.stroke();
+  }
+  ctx.fillStyle='#7a5a3e';ctx.fillRect(sx-h.w/2,sy-h.h/2,h.w,h.h);
+  ctx.fillStyle='#8f6b48';ctx.fillRect(sx-h.w/2,sy-h.h/2,h.w,h.h*.32);
+  /* paper-cut roof */
+  ctx.fillStyle=h.roof<.5?'#3d3a6e':'#6e3a4a';
+  ctx.beginPath();
+  ctx.moveTo(sx-h.w*.68,sy-h.h*.42);ctx.lineTo(sx,sy-h.h*1.05);
+  ctx.lineTo(sx+h.w*.68,sy-h.h*.42);ctx.lineTo(sx+h.w*.5,sy-h.h*.28);
+  ctx.lineTo(sx-h.w*.5,sy-h.h*.28);ctx.closePath();ctx.fill();
+  if(h.lit){
+    ctx.fillStyle='#ffd98a';
+    ctx.fillRect(sx-h.w*.28,sy-h.h*.12,13,15);
+    ctx.fillRect(sx+h.w*.12,sy-h.h*.12,13,15);
+    glow(h.x,h.y,64,'rgba(255,180,80,.55)',.5);
+  }
+}
+function drawLandmarks(t){
+  /* market stalls with striped awnings */
+  for(const s of stalls){
+    if(!onScreen(s.x,s.y,120))continue;
+    const[sx,sy]=w2s(s.x,s.y);
+    ctx.fillStyle='#6b4a2f';ctx.fillRect(sx-26,sy-6,52,30);
+    const cols=['#c94f4f','#e0a458','#4f8a7a','#7a5aa0'];
+    for(let i=0;i<5;i++){
+      ctx.fillStyle=cols[(i+Math.floor(s.c*4))%4];
+      ctx.beginPath();
+      ctx.moveTo(sx-32+i*13,sy-8);ctx.lineTo(sx-19+i*13,sy-8);
+      ctx.lineTo(sx-24+i*13,sy-30);ctx.lineTo(sx-37+i*13,sy-30);
+      ctx.closePath();ctx.fill();
+    }
+    glow(s.x,s.y-10,52,'rgba(255,190,90,.5)',.45);
+  }
+  /* hilltop shrine: torii + hall */
+  const sh=lm('shrine');let[sx,sy]=w2s(sh.x,sh.y);
+  if(onScreen(sh.x,sh.y,320)){
+    ctx.fillStyle='#a83a3a';
+    ctx.fillRect(sx-64,sy-96,128,13);ctx.fillRect(sx-50,sy-66,100,9);
+    ctx.fillRect(sx-52,sy-96,11,96);ctx.fillRect(sx+41,sy-96,11,96);
+    ctx.fillStyle='#5a4632';ctx.fillRect(sx-58,sy-6,116,58);
+    ctx.fillStyle='#33305e';
+    ctx.beginPath();ctx.moveTo(sx-76,sy-4);ctx.lineTo(sx,sy-58);ctx.lineTo(sx+76,sy-4);
+    ctx.closePath();ctx.fill();
+    ctx.fillStyle='#ffd98a';ctx.fillRect(sx-16,sy+12,32,40);
+    glow(sh.x,sh.y,150,'rgba(255,190,90,.6)',.65);
+  }
+  /* half-sunken clock tower in the river */
+  const tw=lm('tower');[sx,sy]=w2s(tw.x,tw.y);
+  if(onScreen(tw.x,tw.y,380)){
+    ctx.save();ctx.translate(sx,sy);ctx.rotate(0.045);
+    ctx.fillStyle='rgba(255,170,90,.22)';
+    ctx.beginPath();ctx.ellipse(0,96,86,26,0,0,TAU);ctx.fill(); /* reflection */
+    ctx.fillStyle='#4a4468';ctx.fillRect(-42,-190,84,286);
+    ctx.fillStyle='#5a5480';ctx.fillRect(-42,-190,30,286);
+    ctx.fillStyle='#2e2a4e';
+    ctx.beginPath();ctx.moveTo(-58,-186);ctx.lineTo(0,-262);ctx.lineTo(58,-186);
+    ctx.closePath();ctx.fill();
+    ctx.fillStyle='#ffd98a';ctx.beginPath();ctx.arc(0,-252,7,0,TAU);ctx.fill();
+    /* clock face */
+    ctx.fillStyle='#f6e3b8';ctx.beginPath();ctx.arc(0,-128,34,0,TAU);ctx.fill();
+    ctx.strokeStyle='#6b4a2f';ctx.lineWidth=4;ctx.stroke();
+    const bellFrac=clamp(G.time/G.bell,0,1),ang=-Math.PI/2+bellFrac*Math.PI*1.5;
+    ctx.strokeStyle='#333';ctx.lineWidth=4;
+    ctx.beginPath();ctx.moveTo(0,-128);
+    ctx.lineTo(Math.cos(ang)*24,-128+Math.sin(ang)*24);ctx.stroke();
+    ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(0,-128);ctx.lineTo(10,-146);ctx.stroke();
+    /* lit windows down the shaft */
+    ctx.fillStyle='#ffd98a';
+    for(let i=0;i<4;i++)ctx.fillRect(-9,-70+i*44,18,22);
+    /* waterline */
+    ctx.fillStyle='rgba(70,140,190,.55)';ctx.fillRect(-52,66,104,34);
+    ctx.restore();
+    glow(tw.x,tw.y-120,170,'rgba(255,190,90,.55)',.55);
+  }
+  /* landmark labels */
+  ctx.save();ctx.textAlign='center';
+  ctx.font='italic 17px Georgia,serif';
+  for(const l of LANDMARKS){
+    if(!onScreen(l.x,l.y,300))continue;
+    const[lx,ly]=w2s(l.x,l.y);
+    ctx.fillStyle='rgba(20,14,44,.55)';
+    const w=ctx.measureText(l.name).width+18;
+    ctx.beginPath();ctx.roundRect(lx-w/2,ly-118,w,26,13);ctx.fill();
+    ctx.fillStyle='#ffe2a8';ctx.fillText(l.name,lx,ly-100);
+  }
+  ctx.restore();
+}
+function drawNature(t){
+  for(const tr of trees){
+    if(!onScreen(tr.x,tr.y,120))continue;
+    const[sx,sy]=w2s(tr.x,tr.y);
+    if(tr.bamboo){
+      ctx.strokeStyle='#3f7a4a';ctx.lineWidth=5;
+      for(let i=-2;i<=2;i++){
+        ctx.beginPath();ctx.moveTo(sx+i*9,sy+16);
+        ctx.quadraticCurveTo(sx+i*11,sy-46*tr.s,sx+i*15+Math.sin(t+tr.x)*3,sy-86*tr.s);
+        ctx.stroke();
+      }
+      ctx.fillStyle='rgba(90,170,100,.75)';
+      ctx.beginPath();ctx.ellipse(sx,sy-84*tr.s,32*tr.s,14*tr.s,0,0,TAU);ctx.fill();
+    }else{
+      ctx.fillStyle='#4a3524';ctx.fillRect(sx-4,sy-6,8,26);
+      ctx.fillStyle=tr.hue<.3?'rgba(190,110,90,.9)':'rgba(52,105,72,.92)';
+      ctx.beginPath();ctx.arc(sx,sy-26*tr.s,27*tr.s,0,TAU);ctx.fill();
+      ctx.fillStyle='rgba(255,190,120,.20)';
+      ctx.beginPath();ctx.arc(sx-10*tr.s,sy-42*tr.s,20*tr.s,0,TAU);ctx.fill();
+    }
+  }
+  ctx.strokeStyle='rgba(140,190,130,.85)';ctx.lineWidth=3;
+  for(const r of reeds){
+    if(!onScreen(r.x,r.y,70))continue;
+    const[sx,sy]=w2s(r.x,r.y),sw=Math.sin(t*1.6+r.ph)*4;
+    for(let i=-1;i<=1;i++){
+      ctx.beginPath();ctx.moveTo(sx+i*6,sy+8);
+      ctx.quadraticCurveTo(sx+i*7,sy-22*r.s,sx+i*8+sw,sy-40*r.s);ctx.stroke();
+    }
+  }
+  /* dock lanterns + bank lanterns */
+  for(const l of lanterns){
+    if(!onScreen(l.x,l.y,160))continue;
+    const[sx,sy]=w2s(l.x,l.y),lit=!l.dock||l.dock.lit;
+    ctx.strokeStyle='#3a2c1e';ctx.lineWidth=4;
+    ctx.beginPath();ctx.moveTo(sx,sy+26);ctx.lineTo(sx,sy-18);ctx.stroke();
+    if(lit){
+      glow(l.x,l.y-24,74,'rgba(255,180,80,.8)',.75);
+      ctx.fillStyle='#ffcf87';
+      ctx.beginPath();ctx.ellipse(sx,sy-24,10,13,0,0,TAU);ctx.fill();
+      ctx.fillStyle='#fff3d6';
+      ctx.beginPath();ctx.ellipse(sx,sy-24,5,8,0,0,TAU);ctx.fill();
+    }else{
+      ctx.fillStyle='#5a4a3a';
+      ctx.beginPath();ctx.ellipse(sx,sy-24,10,13,0,0,TAU);ctx.fill();
+    }
+  }
+  /* dock name boards */
+  ctx.save();ctx.textAlign='center';ctx.font='15px Georgia,serif';
+  for(const d of DOCKS){
+    if(!onScreen(d.x,d.y,220))continue;
+    const[sx,sy]=w2s(d.x,d.y);
+    ctx.fillStyle='rgba(20,14,44,.6)';
+    const w=ctx.measureText('⚓ '+d.name).width+16;
+    ctx.beginPath();ctx.roundRect(sx-w/2,sy+34,w,24,12);ctx.fill();
+    ctx.fillStyle=d.lit?'#ffe2a8':'#b8a888';
+    ctx.fillText('⚓ '+d.name,sx,sy+51);
+  }
+  ctx.restore();
+}
+function drawFigure(x,y,color,name,t,walking){
+  const[sx,sy]=w2s(x,y),bob=walking?Math.sin(t*11)*2.4:Math.sin(t*2+x)*0.8;
+  ctx.fillStyle='rgba(0,0,0,.3)';
+  ctx.beginPath();ctx.ellipse(sx,sy+22,17,6,0,0,TAU);ctx.fill();
+  ctx.fillStyle=color;
+  ctx.beginPath();ctx.moveTo(sx-13,sy+20+bob);ctx.lineTo(sx-8,sy-12+bob);
+  ctx.lineTo(sx+8,sy-12+bob);ctx.lineTo(sx+13,sy+20+bob);ctx.closePath();ctx.fill();
+  ctx.fillStyle='#f2c9a0';ctx.beginPath();ctx.arc(sx,sy-20+bob,9.5,0,TAU);ctx.fill();
+  ctx.fillStyle='#e8c96a'; /* conical hat */
+  ctx.beginPath();ctx.moveTo(sx-19,sy-24+bob);ctx.lineTo(sx,sy-40+bob);
+  ctx.lineTo(sx+19,sy-24+bob);ctx.closePath();ctx.fill();
+  if(name){
+    ctx.save();ctx.textAlign='center';ctx.font='13px Georgia,serif';
+    ctx.fillStyle='rgba(255,233,196,.92)';ctx.fillText(name,sx,sy-48+bob);ctx.restore();
+  }
+}
+function drawBoat(t){
+  const[sx,sy]=w2s(G.bx,G.by);
+  ctx.save();ctx.translate(sx,sy+Math.sin(t*2.1)*2.5);ctx.rotate(G.bAngle);
+  ctx.fillStyle='rgba(255,180,90,.20)';
+  ctx.beginPath();ctx.ellipse(0,16,74,20,0,0,TAU);ctx.fill();
+  ctx.fillStyle='#6b4a2f';
+  ctx.beginPath();ctx.moveTo(-62,0);ctx.quadraticCurveTo(-30,22,34,18);
+  ctx.quadraticCurveTo(66,10,74,0);ctx.quadraticCurveTo(66,-10,34,-18);
+  ctx.quadraticCurveTo(-30,-22,-62,0);ctx.closePath();ctx.fill();
+  ctx.fillStyle='#8a623e';
+  ctx.beginPath();ctx.moveTo(-52,0);ctx.quadraticCurveTo(-24,14,30,11);
+  ctx.quadraticCurveTo(56,6,62,0);ctx.quadraticCurveTo(56,-6,30,-11);
+  ctx.quadraticCurveTo(-24,-14,-52,0);ctx.closePath();ctx.fill();
+  /* parcels in the hull */
+  parcels.forEach((p,i)=>{
+    if(p.done)return;
+    ctx.font='17px serif';ctx.textAlign='center';
+    ctx.fillText(p.icon,-26+i*24,7);
+  });
+  /* bow lantern */
+  ctx.fillStyle='#ffcf87';ctx.beginPath();ctx.arc(66,0,7,0,TAU);ctx.fill();
+  ctx.restore();
+  glow(G.bx+Math.cos(G.bAngle)*66,G.by+Math.sin(G.bAngle)*66,86,'rgba(255,180,80,.8)',.8);
+  /* the supervising cat */
+  ctx.save();const[cx,cy]=w2s(G.bx-34,G.by-8);
+  ctx.font='19px serif';ctx.textAlign='center';ctx.fillText('🐱',cx,cy);ctx.restore();
+}
+function drawSpirits(t){
+  for(const s of SPIRITS){
+    if(s.got||!onScreen(s.x,s.y,140))continue;
+    const bobY=s.y+Math.sin(t*1.8+s.ph)*12;
+    glow(s.x,bobY,66,'rgba(140,255,220,.75)',.8);
+    for(let i=0;i<9;i++){
+      const a=t*1.4+s.ph+i*(TAU/9),r=17+Math.sin(t*2.4+i)*6;
+      const[sx,sy]=w2s(s.x+Math.cos(a)*r,bobY+Math.sin(a)*r*.6);
+      ctx.fillStyle='rgba(190,255,230,.95)';
+      ctx.beginPath();ctx.arc(sx,sy,3.2,0,TAU);ctx.fill();
+    }
+    const[sx,sy]=w2s(s.x,bobY);
+    ctx.font='21px serif';ctx.textAlign='center';ctx.fillText('✨',sx,sy+7);
+    if(dist(G.px,G.py,s.x,s.y)<330){
+      ctx.font='italic 13px Georgia,serif';ctx.fillStyle='#c8ffe8';
+      ctx.fillText('click to photograph 📸',sx,sy-34);
+    }
+  }
+  /* ambient fireflies */
+  ctx.save();ctx.globalCompositeOperation='lighter';
+  for(const f of fireflies){
+    const x=f.x+Math.sin(t*f.sp+f.ph)*46,y=f.y+Math.cos(t*f.sp*.8+f.ph)*36;
+    if(!onScreen(x,y,30))continue;
+    const[sx,sy]=w2s(x,y),tw=.5+.5*Math.sin(t*3+f.ph*4);
+    ctx.fillStyle=`rgba(255,230,150,${.25+.55*tw})`;
+    ctx.beginPath();ctx.arc(sx,sy,2.4,0,TAU);ctx.fill();
+  }
+  ctx.restore();
+}
+function drawFog(t){
+  for(let i=0;i<12;i++){
+    const p=riverPointAt((i%6)/5);
+    const x=p[0]+Math.sin(t*.07+i*2.1)*150,y=p[1]+((i*397)%300-150);
+    if(!onScreen(x,y,420))continue;
+    const[sx,sy]=w2s(x,y);
+    const g=ctx.createRadialGradient(sx,sy,0,sx,sy,260);
+    g.addColorStop(0,'rgba(210,200,235,.16)');g.addColorStop(1,'rgba(210,200,235,0)');
+    ctx.fillStyle=g;ctx.beginPath();ctx.arc(sx,sy,260,0,TAU);ctx.fill();
+  }
+}
+function drawMinimap(big){
+  const S=big?Math.min(VW,VH)*0.86:224;
+  const ox=big?(VW-S)/2:VW-S-16,oy=big?(VH-S)/2:16;
+  const k=S/WORLD;
+  ctx.save();
+  ctx.fillStyle='rgba(18,14,42,.88)';
+  ctx.strokeStyle='rgba(255,190,90,.6)';ctx.lineWidth=2;
+  ctx.beginPath();ctx.roundRect(ox-6,oy-6,S+12,S+12,16);ctx.fill();ctx.stroke();
+  ctx.beginPath();ctx.roundRect(ox,oy,S,S,12);ctx.clip();
+  ctx.fillStyle='#23483f';ctx.fillRect(ox,oy,S,S);
+  /* river */
+  ctx.strokeStyle='#3a7cae';ctx.lineWidth=Math.max(3,RIVER_W*2*k);
+  ctx.lineCap='round';ctx.beginPath();
+  riverPts.forEach((p,i)=>i?ctx.lineTo(ox+p[0]*k,oy+p[1]*k):ctx.moveTo(ox+p[0]*k,oy+p[1]*k));
+  ctx.stroke();
+  /* boardwalk */
+  ctx.strokeStyle='rgba(200,160,110,.8)';ctx.lineWidth=2;ctx.beginPath();
+  boardwalk.forEach((p,i)=>i?ctx.lineTo(ox+p[0]*k,oy+p[1]*k):ctx.moveTo(ox+p[0]*k,oy+p[1]*k));
+  ctx.stroke();
+  /* lantern route */
+  ctx.strokeStyle='#ffbe5a';ctx.lineWidth=2.4;ctx.setLineDash([3,6]);ctx.beginPath();
+  DOCKS.forEach((d,i)=>i?ctx.lineTo(ox+d.waterX*k,oy+d.waterY*k)
+                        :ctx.moveTo(ox+d.waterX*k,oy+d.waterY*k));
+  ctx.stroke();ctx.setLineDash([]);
+  /* unexplored fog */
+  ctx.fillStyle='rgba(14,10,34,.78)';
+  const cs=CELL*k;
+  for(let gx=0;gx<WORLD/CELL;gx++)for(let gy=0;gy<WORLD/CELL;gy++)
+    if(!explored.has(gx+','+gy))ctx.fillRect(ox+gx*cs,oy+gy*cs,cs+1,cs+1);
+  /* landmarks + docks */
+  ctx.textAlign='center';
+  for(const l of LANDMARKS){
+    ctx.font=(big?22:13)+'px serif';
+    ctx.fillText(l.kind==='tower'?'🗼':l.kind==='shrine'?'⛩️':l.kind==='market'?'🏮':'🌿',
+      ox+l.x*k,oy+l.y*k+5);
+    if(big){ctx.font='italic 15px Georgia,serif';ctx.fillStyle='#ffe2a8';
+      ctx.fillText(l.name,ox+l.x*k,oy+l.y*k+26);}
+  }
+  for(const d of DOCKS){
+    ctx.fillStyle=d.lit?'#ffd98a':'#8a7a5e';
+    ctx.beginPath();ctx.arc(ox+d.x*k,oy+d.y*k,big?7:4.4,0,TAU);ctx.fill();
+    if(big){ctx.font='14px Georgia,serif';ctx.fillStyle='#ffe9c4';
+      ctx.fillText('⚓ '+d.name,ox+d.x*k,oy+d.y*k-13);}
+  }
+  for(const s of SPIRITS)if(!s.got){
+    ctx.fillStyle='rgba(160,255,225,.9)';
+    ctx.beginPath();ctx.arc(ox+s.x*k,oy+s.y*k,3.4,0,TAU);ctx.fill();
+  }
+  /* player */
+  ctx.fillStyle='#fff';ctx.strokeStyle='#ff9d5c';ctx.lineWidth=2.4;
+  ctx.beginPath();ctx.arc(ox+G.px*k,oy+G.py*k,big?8:5.4,0,TAU);ctx.fill();ctx.stroke();
+  ctx.restore();
+  if(big){
+    ctx.save();ctx.textAlign='center';ctx.font='italic 18px Georgia,serif';
+    ctx.fillStyle='#ffe2a8';
+    ctx.fillText('The flooded valley — dotted gold is the lantern route · M to close',VW/2,oy+S+44);
+    ctx.restore();
+  }
+}
+function render(t){
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  drawTerrain(t);
+  drawRiver(t);
+  drawPaths(t);
+  const sorted=[...houses].sort((a,b)=>a.y-b.y);
+  for(const h of sorted)drawHouse(h);
+  drawLandmarks(t);
+  drawNature(t);
+  drawBoat(t);
+  for(const n of NPCS)drawFigure(n.x,n.y,n.c,dist(G.px,G.py,n.x,n.y)<340?n.name:null,t,false);
+  if(!G.boating)drawFigure(G.px,G.py,'#c95a4a','You · the ferryman',t,G.moving);
+  else drawFigure(G.bx-6,G.by-4,'#c95a4a',null,t,false);
+  drawSpirits(t);
+  drawFog(t);
+  /* dusk vignette */
+  const v=ctx.createRadialGradient(VW/2,VH/2,Math.min(VW,VH)*.42,VW/2,VH/2,Math.max(VW,VH)*.78);
+  v.addColorStop(0,'rgba(0,0,0,0)');v.addColorStop(1,'rgba(10,6,30,.52)');
+  ctx.fillStyle=v;ctx.fillRect(0,0,VW,VH);
+  if(G.flash>0){ctx.fillStyle=`rgba(255,255,255,${G.flash*2.4})`;ctx.fillRect(0,0,VW,VH);}
+  if(G.started)drawMinimap(G.mapOpen);
+}
+let last=performance.now();
+function frame(now){
+  const dt=Math.min(0.05,(now-last)/1000);last=now;
+  update(dt);
+  render(now/1000);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+updateHUD();
+
+/* screenshot / test presets: ?shot=market|tower|shrine|map starts the game
+   at a photogenic spot. Normal play never uses these. */
+const shot=new URLSearchParams(location.search).get('shot');
+if(shot){
+  startGame();
+  document.getElementById('toast').style.display='none';G.toastUntil=0;
+  const place=(x,y,boating)=>{
+    G.px=x;G.py=y;G.camX=x;G.camY=y;
+    if(boating){G.boating=true;G.bx=x;G.by=y;G.bAngle=-Math.PI/2.3;}
+    reveal(x,y);
+  };
+  if(shot==='market'){place(1560,1300,false);DOCKS[2].lit=true;}
+  if(shot==='tower'){const p=riverPointAt(0.655);place(p[0]-20,p[1]+150,true);DOCKS[3].lit=true;}
+  if(shot==='shrine'){place(620,485,false);G.bridge=true;}
+  if(shot==='map'){
+    place(DOCKS[2].x,DOCKS[2].y,false);
+    for(const d of DOCKS){d.lit=true;reveal(d.x,d.y);}
+    for(const l of LANDMARKS)reveal(l.x,l.y);
+    G.mapOpen=true;
+  }
+  updateHUD();
+}
+/* exposed for automated verification */
+window.__LF={G,parcels,DOCKS,SPIRITS,startGame,interact,walkable,boatable};
+</script>
+</body>
+</html>
